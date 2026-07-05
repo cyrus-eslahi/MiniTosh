@@ -1,0 +1,520 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
+#include <math.h>
+
+// ================= USER CONFIG =================
+
+const char* WIFI_SSID     = "DeepSeekBeacon";
+const char* WIFI_PASSWORD = "12092011-04242014";
+
+// OLED pins for Seeed XIAO ESP32C6
+const int OLED_SDA = 22;  // XIAO D4
+const int OLED_SCL = 23;  // XIAO D5
+
+// ===============================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define OLED_ADDR 0x3C
+
+#define MAX_POINTS 64
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+struct Asset {
+  String symbol;
+  String yahooSymbol;
+  String name;
+  float price;
+  float previousClose;
+  float percentChange;
+  float points[MAX_POINTS];
+  int pointCount;
+  bool loaded;
+};
+
+Asset assets[3] = {
+  {"BTC", "BTC-USD", "BITCOIN", 0, 0, 0, {}, 0, false},
+  {"SOL", "SOL-USD", "SOLANA", 0, 0, 0, {}, 0, false},
+  {"VOO", "VOO", "S&P 500 ETF", 0, 0, 0, {}, 0, false}
+};
+
+int currentSlide = 0;
+
+unsigned long lastSlideChange = 0;
+unsigned long lastPriceFetch = 0;
+
+const unsigned long SLIDE_INTERVAL_MS = 5000;              // change slide every 5 sec
+const unsigned long PRICE_INTERVAL_MS = 5UL * 60UL * 1000UL; // refresh prices every 5 min
+
+// ---------- OLED HELPERS ----------
+
+void showMessage(String line1, String line2 = "", String line3 = "") {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println(line1);
+
+  if (line2 != "") {
+    display.setCursor(0, 16);
+    display.println(line2);
+  }
+
+  if (line3 != "") {
+    display.setCursor(0, 32);
+    display.println(line3);
+  }
+
+  display.display();
+}
+
+void setupOLED() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(100000);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("OLED init failed. Check wiring or try 0x3D.");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.display();
+
+  Serial.println("OLED working.");
+}
+
+// ---------- WIFI ----------
+
+void connectWiFi() {
+  showMessage("Connecting WiFi...");
+
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(WIFI_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  unsigned long start = millis();
+
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    Serial.print(".");
+    delay(500);
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi connected.");
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
+
+    showMessage("WiFi Connected!", WiFi.localIP().toString());
+  } else {
+    Serial.println("WiFi failed.");
+    showMessage("WiFi Failed", "Check name/pass");
+  }
+
+  delay(1000);
+}
+
+// ---------- HTTPS GET ----------
+
+String httpsGET(const char* host, String path) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(25000);
+  client.setHandshakeTimeout(30);
+
+  Serial.print("Connecting to ");
+  Serial.println(host);
+
+  if (!client.connect(host, 443)) {
+    Serial.println("HTTPS connection failed.");
+    return "";
+  }
+
+  client.print("GET ");
+  client.print(path);
+  client.println(" HTTP/1.1");
+  client.print("Host: ");
+  client.println(host);
+  client.println("User-Agent: Mozilla/5.0 ESP32-C6");
+  client.println("Accept: application/json");
+  client.println("Connection: close");
+  client.println();
+
+  String response = "";
+  unsigned long startTime = millis();
+
+  while (millis() - startTime < 25000) {
+    while (client.available()) {
+      char c = client.read();
+      response += c;
+
+      // Prevent memory from getting stupid huge
+      if (response.length() > 30000) {
+        break;
+      }
+    }
+
+    if (!client.connected()) {
+      break;
+    }
+
+    if (response.length() > 30000) {
+      break;
+    }
+
+    delay(1);
+  }
+
+  client.stop();
+
+  if (response.length() == 0) {
+    Serial.println("Empty response.");
+    return "";
+  }
+
+  return response;
+}
+
+// ---------- PARSING HELPERS ----------
+
+float extractNumberAfter(String text, String key) {
+  int idx = text.indexOf(key);
+
+  if (idx == -1) {
+    return -1;
+  }
+
+  int start = idx + key.length();
+  int end = text.indexOf(",", start);
+
+  if (end == -1) {
+    end = text.indexOf("}", start);
+  }
+
+  if (end == -1) {
+    return -1;
+  }
+
+  String num = text.substring(start, end);
+  num.trim();
+
+  return num.toFloat();
+}
+
+void parseClosePoints(String response, Asset &asset) {
+  asset.pointCount = 0;
+
+  int closeIdx = response.indexOf("\"close\":[");
+  if (closeIdx == -1) {
+    Serial.println("No close array found.");
+    return;
+  }
+
+  int start = closeIdx + strlen("\"close\":[");
+  int end = response.indexOf("]", start);
+
+  if (end == -1) {
+    Serial.println("No close array ending found.");
+    return;
+  }
+
+  String closeArray = response.substring(start, end);
+
+  int pos = 0;
+
+  while (pos < closeArray.length() && asset.pointCount < MAX_POINTS) {
+    int comma = closeArray.indexOf(",", pos);
+
+    if (comma == -1) {
+      comma = closeArray.length();
+    }
+
+    String value = closeArray.substring(pos, comma);
+    value.trim();
+
+    if (value != "null" && value.length() > 0) {
+      float p = value.toFloat();
+
+      if (p > 0) {
+        asset.points[asset.pointCount] = p;
+        asset.pointCount++;
+      }
+    }
+
+    pos = comma + 1;
+  }
+
+  Serial.print(asset.symbol);
+  Serial.print(" chart points: ");
+  Serial.println(asset.pointCount);
+}
+
+bool fetchAsset(Asset &asset) {
+  Serial.print("Fetching ");
+  Serial.println(asset.symbol);
+
+  showMessage("Fetching", asset.symbol);
+
+  String path = "/v8/finance/chart/";
+  path += asset.yahooSymbol;
+  path += "?range=1d&interval=30m";
+
+  String response = httpsGET("query1.finance.yahoo.com", path);
+
+  if (response == "") {
+    Serial.print(asset.symbol);
+    Serial.println(" failed: empty response.");
+    return false;
+  }
+
+  float price = extractNumberAfter(response, "\"regularMarketPrice\":");
+  float previousClose = extractNumberAfter(response, "\"chartPreviousClose\":");
+
+  if (price <= 0) {
+    Serial.print(asset.symbol);
+    Serial.println(" failed: no price.");
+    return false;
+  }
+
+  if (previousClose <= 0) {
+    previousClose = price;
+  }
+
+  asset.price = price;
+  asset.previousClose = previousClose;
+  asset.percentChange = ((asset.price - asset.previousClose) / asset.previousClose) * 100.0;
+
+  parseClosePoints(response, asset);
+
+  // If chart failed, still make a flat line from price
+  if (asset.pointCount < 2) {
+    asset.points[0] = asset.previousClose;
+    asset.points[1] = asset.price;
+    asset.pointCount = 2;
+  }
+
+  asset.loaded = true;
+
+  Serial.print(asset.symbol);
+  Serial.print(" price: ");
+  Serial.println(asset.price);
+
+  Serial.print(asset.symbol);
+  Serial.print(" change: ");
+  Serial.print(asset.percentChange);
+  Serial.println("%");
+
+  return true;
+}
+
+void fetchAllAssets() {
+  if (WiFi.status() != WL_CONNECTED) {
+    showMessage("No WiFi", "Can't fetch prices");
+    return;
+  }
+
+  showMessage("Fetching prices...");
+
+  for (int i = 0; i < 3; i++) {
+    fetchAsset(assets[i]);
+    delay(700);
+  }
+
+  lastPriceFetch = millis();
+
+  showMessage("Prices Loaded");
+  delay(800);
+}
+
+// ---------- DISPLAY FORMAT ----------
+
+String formatPrice(Asset &asset) {
+  if (!asset.loaded || asset.price <= 0) {
+    return "$--";
+  }
+
+  if (asset.symbol == "BTC") {
+    return "$" + String((int)round(asset.price));
+  }
+
+  return "$" + String(asset.price, 2);
+}
+
+String formatPercent(float percent) {
+  String sign = "";
+
+  if (percent > 0) {
+    sign = "+";
+  }
+
+  return sign + String(percent, 1) + "%";
+}
+
+void drawUpArrow(int x, int y) {
+  display.drawLine(x + 2, y + 10, x + 10, y + 2, SSD1306_WHITE);
+  display.drawLine(x + 10, y + 2, x + 10, y + 8, SSD1306_WHITE);
+  display.drawLine(x + 10, y + 2, x + 4, y + 2, SSD1306_WHITE);
+}
+
+void drawDownArrow(int x, int y) {
+  display.drawLine(x + 2, y + 2, x + 10, y + 10, SSD1306_WHITE);
+  display.drawLine(x + 10, y + 10, x + 10, y + 4, SSD1306_WHITE);
+  display.drawLine(x + 10, y + 10, x + 4, y + 10, SSD1306_WHITE);
+}
+
+void drawSparkline(Asset &asset, int x, int y, int width, int height) {
+  if (asset.pointCount < 2) {
+    return;
+  }
+
+  float minVal = asset.points[0];
+  float maxVal = asset.points[0];
+
+  for (int i = 0; i < asset.pointCount; i++) {
+    if (asset.points[i] < minVal) {
+      minVal = asset.points[i];
+    }
+
+    if (asset.points[i] > maxVal) {
+      maxVal = asset.points[i];
+    }
+  }
+
+  if (maxVal - minVal < 0.0001) {
+    display.drawLine(x, y + height / 2, x + width, y + height / 2, SSD1306_WHITE);
+    return;
+  }
+
+  int lastX = x;
+  int lastY = y + height - (int)(((asset.points[0] - minVal) / (maxVal - minVal)) * height);
+
+  for (int i = 1; i < asset.pointCount; i++) {
+    int px = x + (i * width) / (asset.pointCount - 1);
+    int py = y + height - (int)(((asset.points[i] - minVal) / (maxVal - minVal)) * height);
+
+    display.drawLine(lastX, lastY, px, py, SSD1306_WHITE);
+
+    lastX = px;
+    lastY = py;
+  }
+
+  // tiny dot at the latest price
+  display.fillCircle(lastX, lastY, 1, SSD1306_WHITE);
+}
+
+// ---------- SCREEN DRAWING ----------
+
+void drawAssetScreen(Asset &asset) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  if (!asset.loaded) {
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.println(asset.symbol);
+
+    display.setTextSize(1);
+    display.setCursor(0, 28);
+    display.println("No data yet");
+    display.println("Check WiFi/API");
+
+    display.display();
+    return;
+  }
+
+  // Big symbol, like your example
+  display.setTextSize(3);
+  display.setCursor(0, 0);
+  display.println(asset.symbol);
+
+  // Arrow and percent on top-right
+  if (asset.percentChange >= 0) {
+    drawUpArrow(104, 0);
+  } else {
+    drawDownArrow(104, 0);
+  }
+
+  display.setTextSize(1);
+  display.setCursor(88, 16);
+  display.println(formatPercent(asset.percentChange));
+
+  // Asset name
+  display.setTextSize(1);
+  display.setCursor(0, 27);
+  display.println(asset.name);
+
+  // Price
+  display.setTextSize(2);
+  display.setCursor(0, 38);
+  display.println(formatPrice(asset));
+
+  // Bottom tiny day chart
+  drawSparkline(asset, 0, 55, 127, 8);
+
+  display.display();
+}
+
+// ---------- MAIN ----------
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println();
+  Serial.println("Booting XIAO ESP32C6 Market Slideshow...");
+
+  setupOLED();
+
+  showMessage("Market Display", "BTC SOL VOO", "Starting...");
+  delay(1000);
+
+  connectWiFi();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    fetchAllAssets();
+  }
+
+  lastSlideChange = millis();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected. Reconnecting...");
+    connectWiFi();
+
+    if (WiFi.status() == WL_CONNECTED) {
+      fetchAllAssets();
+    }
+  }
+
+  if (millis() - lastPriceFetch >= PRICE_INTERVAL_MS) {
+    fetchAllAssets();
+  }
+
+  if (millis() - lastSlideChange >= SLIDE_INTERVAL_MS) {
+    currentSlide++;
+
+    if (currentSlide >= 3) {
+      currentSlide = 0;
+    }
+
+    lastSlideChange = millis();
+  }
+
+  drawAssetScreen(assets[currentSlide]);
+  delay(500);
+}
