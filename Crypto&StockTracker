@@ -8,8 +8,8 @@
 
 // ================= USER CONFIG =================
 
-const char* WIFI_SSID     = "DeepSeekBeacon";
-const char* WIFI_PASSWORD = "12092011-04242014";
+const char* WIFI_SSID     = "INPUT YOUR WIFI NAME";
+const char* WIFI_PASSWORD = "INPUT YOUR PASSWORD";
 
 // OLED pins for Seeed XIAO ESP32C6
 const int OLED_SDA = 22;  // XIAO D4
